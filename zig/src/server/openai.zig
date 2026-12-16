@@ -211,10 +211,8 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
     gone.conn.id = id;
     gone.conn.nameRequest(cancel_ids.alias orelse id); // the X-Request-Id: an id the cancel route takes
     var cx: Cx = .{ .a = a, .skip_request_log = skip_request_log, .request_id = id };
-    // TENSORFOLD_REQUEST_JOURNAL: off, `observed` is `out` and the trace does nothing
     var trace: @import("request_trace.zig").Trace = .{ .journal = srv.config.journal, .a = a, .id = id, .parent = out, .reply_log = if (srv.config.request_log_replies) srv.config.request_log else null };
-    // background work is not client traffic: it gets neither a request line nor a reply line
-    if (request_log.isBackground(raw)) trace.reply_log = null;
+    if (request_log.isBackground(raw)) trace.reply_log = null else if (srv.history) |h| trace.observe(h, gone.conn, raw);
     defer trace.finish();
     const observed = trace.out();
     if (trace.begin(raw, is_chat, gone.conn.key_label orelse "")) return trace.refuse(id);
@@ -242,7 +240,7 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
         @import("cache_salt.zig").ofRequest(srv, p.input.cache_salt, gone.conn.key_digest);
     if (p.prompts.len > 0) return prompt_list.run(srv, a, observed, gone, p, p.prompts, raw);
     if (p.choices > 1) return @import("choices.zig").run(srv, a, observed, gone, is_chat, p, raw);
-    if (srv.config.journal != null or srv.config.request_log_replies) p.input.trace = &trace;
+    if (trace.enabled()) p.input.trace = &trace;
     const turn = cortheon.begin(srv, a, raw, id, is_chat, &p.input);
     var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw } };
     if (p.stream) r.stream(gone, field) else r.whole(gone, field);

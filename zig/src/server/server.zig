@@ -100,6 +100,7 @@ pub const Server = struct {
     /// Template's empty system turn prefix (`<|im_start|>system\n<|im_end|>\n`), stripped when Folded Memory fires.
     empty_system_prefix: []const u32 = &.{},
     metrics: metrics.Metrics,
+    history: ?*@import("request_history.zig").History = null,
     /// Scheduler load the engine publishes as it works, and this server's identity and activity (load_ledger.zig).
     load: api.load_ledger.Ledger,
     store: responses.Store,

@@ -322,6 +322,18 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     const lis = (if (s.listener) |held| held else if (args.listen_fd) |fd| @import("listen_fd.zig").open(fd) else if (args.unix_socket) |path| openUnix(a, path) else openTcp(io, args)) orelse return 1;
     installSignals(store.enabled());
     const port = lis.port();
+    if (@import("builtin").os.tag == .macos and !args.confidential) {
+        if (env(s, "TENSORFOLD_REQUEST_HISTORY")) |mode| {
+            const history = @import("request_history.zig");
+            if (lis.boundAddress()) |addr| if (auth.loopbackAddress(addr)) {
+                srv.history = history.History.start(a, gpa, io, env(s, "HOME") orelse "", port, mode) catch |err| blk: {
+                    log.line("request history unavailable: {s}", .{@errorName(err)});
+                    break :blk null;
+                };
+            };
+        }
+    }
+    defer if (srv.history) |history| history.close();
     platform.optional_libraries.warnMissing(.grammar, a, io, platform);
     if (args.vision_pdf) @import("pdf.zig").logStartup(a, io);
     if (s.on_listen) |f| f(port);
@@ -384,6 +396,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     if (journal) |j| j.stopped(); // a stop, not a crash: requests still open are not quarantined
     accept_stop.store(true, .release);
     accept.join();
+    // An idle HTTP connection can force process exit below, bypassing deferred cleanup.
+    if (srv.history) |history| history.stopReader();
     lis.close();
     if (drawing) ticker.finish();
     if (srv.idle_manager) |m| idle_unload.stopTimer(m);

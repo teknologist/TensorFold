@@ -44,13 +44,28 @@ pub const Trace = struct {
     prompt_tokens: ?i64 = null,
     cached_tokens: ?i64 = null,
     completion_tokens: ?i64 = null,
+    history: ?struct {
+        store: *@import("request_history.zig").History,
+        conn: *@import("http_conn.zig").Conn,
+        body: Value,
+        start_ms: i64,
+        tick: i64,
+    } = null,
+
+    pub fn observe(t: *Trace, h: *@import("request_history.zig").History, conn: *@import("http_conn.zig").Conn, body: Value) void {
+        t.history = .{ .store = h, .conn = conn, .body = body, .start_ms = std.Io.Clock.real.now(h.io).toMilliseconds(), .tick = std.Io.Clock.awake.now(h.io).toMilliseconds() };
+    }
+
+    pub fn enabled(t: *const Trace) bool {
+        return t.history != null or t.journal != null or t.reply_log != null;
+    }
 
     /// The finish's measures: several generations sum their counts and keep the last one's timings.
     pub const Timing = struct { queue_ms: f64, ttft_ms: ?f64, decode_tps: f64, prompt: usize, cached: usize, completion: usize };
 
     /// A generation's measures, as the done log line reports them; nothing is measured here.
     pub fn timed(t: *Trace, r: anytype) void {
-        if (t.journal == null and t.reply_log == null) return;
+        if (!t.enabled()) return;
         const before: Timing = t.timing orelse .{ .queue_ms = 0, .ttft_ms = null, .decode_tps = 0, .prompt = 0, .cached = 0, .completion = 0 };
         t.timing = .{
             .queue_ms = r.queued_s * 1000,
@@ -116,6 +131,7 @@ pub const Trace = struct {
 
     /// The finish: status, outcome and the reply as the chat route produced it, written once the reply has gone.
     pub fn finish(t: *Trace) void {
+        if (t.history) |h| h.store.record(t, h.conn, h.body, h.start_ms, h.tick);
         if (t.journal) |j| if (t.started) t.end(j) catch {};
         if (t.reply_log) |path| if (t.status != 0) t.writeReply(path);
     }
@@ -189,9 +205,8 @@ pub const Trace = struct {
         reply(t, cx.status(), openai.wrapError(t.a, body) catch return);
     }
 
-    /// The parent itself when neither the journal nor the reply log is on, so a request runs as it would without one.
     pub fn out(t: *Trace) openai.Out {
-        if (t.journal == null and t.reply_log == null) return t.parent;
+        if (!t.enabled()) return t.parent;
         // Keep each vtable comptime: a runtime field in a returned anonymous table would dangle.
         const vt: *const openai.Out.VTable = if (t.parent.vt.progress != null)
             &.{ .open = open, .event = event, .reply = reply, .keepalive = keepalive, .progress = progress }
@@ -251,8 +266,9 @@ pub const Trace = struct {
 
     /// What a reply payload carries for the reply record: the first choice's text, reasoning and finish reason.
     fn capture(t: *Trace, p: Value, part: []const u8) void {
-        if (t.reply_log == null) return;
-        if (p.get("error")) |e| if (e.get("message")) |m| {
+        if (p.get("usage")) |u| t.usage(u);
+        if (t.reply_log == null and (t.history == null or !t.history.?.store.capture)) return;
+        if (t.reply_log != null) if (p.get("error")) |e| if (e.get("message")) |m| {
             if (m == .string) {
                 const kept = request_log.cutTo(m.string, request_log.error_limit);
                 if (t.a.dupe(u8, kept) catch null) |s| t.error_message = s;
@@ -263,26 +279,26 @@ pub const Trace = struct {
             if (choice.get("index")) |i| if (i.int64() orelse 0 != 0) continue;
             if (choice.get(part)) |body| {
                 if (body.strField("content")) |s| t.add(&t.text, s);
-                if (body.strField("reasoning_content") orelse body.strField("reasoning")) |s| {
+                if (t.reply_log != null) if (body.strField("reasoning_content") orelse body.strField("reasoning")) |s| {
                     t.have_reasoning = true;
                     t.add(&t.reasoning, s);
-                }
+                };
             }
             // a legacy completion's text is its choice's, not a delta's or a message's
             if (choice.strField("text")) |s| t.add(&t.text, s);
-            if (choice.strField("finish_reason")) |f| {
+            if (t.reply_log != null) if (choice.strField("finish_reason")) |f| {
                 if (t.a.dupe(u8, f) catch null) |s| t.finish_reason = s;
-            }
+            };
         };
-        if (p.get("usage")) |u| t.usage(u);
     }
 
     /// Appends one piece while text and reasoning are under ``text_limit`` together; past it, the record says cut.
     fn add(t: *Trace, list: *std.ArrayList(u8), bytes: []const u8) void {
         if (t.cut or bytes.len == 0) return;
-        if (t.text.items.len + t.reasoning.items.len + bytes.len > text_limit) {
+        const limit = if (t.reply_log == null) @import("request_history.zig").excerpt_limit else text_limit;
+        if (t.text.items.len + t.reasoning.items.len + bytes.len > limit) {
             const used = t.text.items.len + t.reasoning.items.len;
-            list.appendSlice(t.a, request_log.cutTo(bytes, text_limit - used)) catch {};
+            list.appendSlice(t.a, request_log.cutTo(bytes, limit - used)) catch {};
             t.cut = true;
             return;
         }
